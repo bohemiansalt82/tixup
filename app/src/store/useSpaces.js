@@ -25,6 +25,9 @@ const ACTIVE_SPACE_KEY = 'tixup-active-space';
 const ACTIVE_BOX_KEY = 'tixup-active-box';
 const spacesKey = (userId) => `tixup-spaces-${userId}`;
 const boxesKey = (spaceId) => `tixup-boxes-${spaceId}`;
+// `tixup-boxes-<spaceId>` is not per account: remember whose boxes it holds, and drop it when
+// another account signs in (a member's empty list used to be published as the owner's).
+const BOX_CACHE_USER_KEY = 'tixup-cache-user';
 
 const PUSH_DEBOUNCE_MS = 700;
 const POLL_MS = 15000;
@@ -104,8 +107,20 @@ export function addMembers(userId, spaceId, emails) {
   schedulePush();
 }
 
-/** Accepts an invite payload: adds the space (if missing) to this user and makes it active. */
+/**
+ * Accepts an invite payload: adds the space (if missing) to this user and makes it active.
+ * Before the account's profile has been pulled the join is queued and applied right after the
+ * pull: joining first used to publish this browser's local list (often just the joined space,
+ * with no boxes) over the server profile, which wiped the account's other spaces and boxes.
+ */
 export function joinSpace(userId, invite) {
+  if (canSync() && !sync.disabled && sync.user?.id === userId && sync.rev === null) {
+    sync.pendingJoins.push(invite);
+    return;
+  }
+  applyJoin(userId, invite);
+}
+function applyJoin(userId, invite) {
   const spaces = getSpaces(userId);
   if (!spaces.some((s) => s.id === invite.id)) {
     const space = {
@@ -203,7 +218,14 @@ const sync = {
   pulling: false,
   timer: null,
   disabled: false, // deployed backend predates the profile actions → local-only this session
+  pendingJoins: [],  // invites accepted before the first pull (applied once it is in)
 };
+/**
+ * True once this browser holds the account's profile as the server has it (or there is no
+ * backend). Until then the box list in localStorage may be empty or another account's, so
+ * nothing may publish it: not the profile push, not the owner's box list on the space document.
+ */
+export const isProfileSynced = () => !canSync() || sync.disabled || sync.rev !== null;
 /** A backend without the profile actions answers "Unknown action": stop retrying until reload. */
 function noteBackendError(err) {
   if (err && /unknown action/i.test(err.message || '')) {
@@ -244,6 +266,9 @@ function schedulePush() {
 async function push() {
   const user = sync.user;
   if (!user || !canSync() || sync.disabled) return;
+  // Never publish before the first pull: the local copy may be stale or empty and would replace
+  // the server profile (last write wins). The pull publishes pending changes once merged.
+  if (sync.rev === null) { sync.dirty = true; return; }
   if (sync.pushing) { sync.dirty = true; return; }
   sync.dirty = false;
   sync.pushing = true;
@@ -266,11 +291,14 @@ async function push() {
 
 async function pull() {
   const user = sync.user;
-  if (!user || !canSync() || sync.disabled || sync.dirty || sync.pushing || sync.pulling) return;
+  if (!user || !canSync() || sync.disabled || sync.pushing || sync.pulling) return;
+  // Local edits wait to be pushed — except before the first pull, when pushes are held back.
+  if (sync.dirty && sync.rev !== null) return;
   sync.pulling = true;
   try {
     const r = await loadRemoteProfile(user);
-    if (sync.user !== user || sync.dirty || sync.pushing) return; // local edits happened meanwhile
+    if (sync.user !== user) return;
+    if (sync.rev !== null && (sync.dirty || sync.pushing)) return; // local edits happened meanwhile
     if (!r.found) {
       // Nothing on the server yet: publish what this browser has (or the default made below).
       sync.rev = 0;
@@ -300,13 +328,15 @@ async function pull() {
       if (target) { localStorage.setItem(ACTIVE_SPACE_KEY, target.id); localStorage.removeItem(ACTIVE_BOX_KEY); }
     }
     emit();
-    if (missing.length) push();
+    if (missing.length || sync.dirty) push();
   } catch (err) {
     noteBackendError(err);
     if (!sync.disabled) console.warn('Tixup sync: profile pull failed', err);
   } finally {
     sync.pulling = false;
     if (sync.user === user) {
+      // Invites opened before the pull: join now, on top of the account's real list.
+      if (sync.rev !== null) sync.pendingJoins.splice(0).forEach((inv) => applyJoin(user.id, inv));
       ensureDefaults(user.id);
       setReady(true);
     }
@@ -326,6 +356,12 @@ export function useSpaceSync(user) {
     sync.user = me;
     sync.rev = null;
     sync.dirty = false;
+    sync.pendingJoins = [];
+    const cacheUser = readStr(BOX_CACHE_USER_KEY);
+    if (cacheUser && cacheUser !== userId) {
+      Object.keys(localStorage).filter((k) => k.startsWith('tixup-boxes-')).forEach((k) => localStorage.removeItem(k));
+    }
+    if (cacheUser !== userId) localStorage.setItem(BOX_CACHE_USER_KEY, userId);
     // Account switch: never keep the previous account's active space / box (browser-wide keys).
     // A returning account in a fresh browser gets its last active space back from the profile pull.
     const staleActive = getActiveSpaceId();
@@ -342,7 +378,7 @@ export function useSpaceSync(user) {
     const readyTimeout = setTimeout(() => { if (sync.user === me) setReady(true); }, READY_TIMEOUT_MS);
     const onVisible = () => { if (document.visibilityState === 'visible') pull(); };
     const onHide = () => {
-      if (!sync.dirty) return;
+      if (!sync.dirty || sync.rev === null) return;
       const { spaces, boxes, active } = snapshot(userId);
       if (beaconSaveRemoteProfile(me, spaces, boxes, active)) sync.dirty = false;
     };

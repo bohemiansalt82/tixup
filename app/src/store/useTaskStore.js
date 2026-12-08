@@ -3,6 +3,7 @@ import { CENTER_PX } from '../constants';
 import { uid, rebaseTasks, recordHistory } from '../utils/timeline';
 import { canSync, loadRemoteSpace, saveRemoteSpace, beaconSaveRemoteSpace } from './remote';
 import { cleanAccess, sameEmail } from '../utils/access';
+import { isProfileSynced } from './useSpaces';
 
 const PUSH_DEBOUNCE_MS = 700;
 const POLL_MS = 15000;
@@ -79,7 +80,9 @@ export function useTaskStore(spaceId, { space = null, user = null, boxes = null 
   const spaceMeta = useCallback(() => {
     const { space: m, boxes: b, isOwner: owner } = metaRef.current;
     const meta = { id: spaceId, name: m?.name, visibility: m?.visibility };
-    if (owner && Array.isArray(b)) {
+    // Box list / rules only once the profile is pulled: before that the local box list may be
+    // empty (fresh browser, another account's cache) and would wipe the space's boxes.
+    if (owner && Array.isArray(b) && isProfileSynced()) {
       meta.boxes = b.map(x => ({ id: x.id, name: x.name }));
       meta.access = cleanAccess(m?.access);
     }
@@ -126,7 +129,7 @@ export function useTaskStore(spaceId, { space = null, user = null, boxes = null 
   useEffect(() => { schedulePushRef.current = schedulePush; }, [schedulePush]);
 
   // Owner changed a box or a permission: publish it (once the backend is known to support it).
-  const sig = isOwner && Array.isArray(boxes) ? shareSig(boxes, space?.access) : null;
+  const sig = isOwner && Array.isArray(boxes) && isProfileSynced() ? shareSig(boxes, space?.access) : null;
   const lastSigRef = useRef(sig);
   useEffect(() => {
     if (sig === lastSigRef.current) return;
@@ -166,7 +169,7 @@ export function useTaskStore(spaceId, { space = null, user = null, boxes = null 
         // Owner: publish the box list / rules when the server's copy differs from ours.
         const { boxes: b, space: m } = metaRef.current;
         const ownerNow = next.owner ? sameEmail(next.owner, metaRef.current.user?.email) : metaRef.current.isOwner;
-        if (ownerNow && Array.isArray(b) && shareSig(r.space.boxes, r.space.access) !== shareSig(b, m?.access)) {
+        if (ownerNow && Array.isArray(b) && isProfileSynced() && shareSig(r.space.boxes, r.space.access) !== shareSig(b, m?.access)) {
           metaRef.current = { ...metaRef.current, isOwner: true };
           setTimeout(() => schedulePushRef.current(), 0);
         }
