@@ -28,6 +28,9 @@ const boxesKey = (spaceId) => `tixup-boxes-${spaceId}`;
 // `tixup-boxes-<spaceId>` is not per account: remember whose boxes it holds, and drop it when
 // another account signs in (a member's empty list used to be published as the owner's).
 const BOX_CACHE_USER_KEY = 'tixup-cache-user';
+// Spaces / boxes the user deleted that the server has not been told about yet. The backend (v5)
+// keeps anything a save leaves out unless it is named here, so a stale list can never wipe data.
+const deletedKey = (userId) => `tixup-deleted-${userId}`;
 
 const PUSH_DEBOUNCE_MS = 700;
 const POLL_MS = 15000;
@@ -137,7 +140,27 @@ function applyJoin(userId, invite) {
   setActiveSpaceId(invite.id);
 }
 
+function readDeleted(userId) {
+  const d = userId ? readJson(deletedKey(userId), null) : null;
+  return { spaces: Array.isArray(d?.spaces) ? d.spaces : [], boxes: Array.isArray(d?.boxes) ? d.boxes : [] };
+}
+function noteDeleted(kind, id) {
+  const userId = sync.user?.id;
+  if (!userId || !canSync()) return;
+  const d = readDeleted(userId);
+  if (!d[kind].includes(id)) d[kind] = [...d[kind], id];
+  localStorage.setItem(deletedKey(userId), JSON.stringify(d));
+}
+/** Drops the ids a successful push carried (deletes made meanwhile stay queued). */
+function clearDeleted(userId, sent) {
+  const d = readDeleted(userId);
+  const next = { spaces: d.spaces.filter((x) => !sent.spaces.includes(x)), boxes: d.boxes.filter((x) => !sent.boxes.includes(x)) };
+  if (next.spaces.length || next.boxes.length) localStorage.setItem(deletedKey(userId), JSON.stringify(next));
+  else localStorage.removeItem(deletedKey(userId));
+}
+
 export function deleteSpace(userId, spaceId) {
+  noteDeleted('spaces', spaceId);
   const rest = getSpaces(userId).filter((s) => s.id !== spaceId);
   writeJson(spacesKey(userId), rest);
   localStorage.removeItem(boxesKey(spaceId));
@@ -178,6 +201,7 @@ export function renameBox(spaceId, boxId, name) {
   schedulePush();
 }
 export function deleteBox(spaceId, boxId) {
+  noteDeleted('boxes', boxId);
   writeJson(boxesKey(spaceId), getBoxes(spaceId).filter((b) => b.id !== boxId));
   if (getActiveBoxId() === boxId) setActiveBoxId(null);
   schedulePush();
@@ -274,8 +298,14 @@ async function push() {
   sync.pushing = true;
   try {
     const { spaces, boxes, active } = snapshot(user.id);
-    const r = await saveRemoteProfile(user, spaces, boxes, active);
-    if (sync.user === user && typeof r.rev === 'number') sync.rev = r.rev;
+    const deleted = readDeleted(user.id);
+    const r = await saveRemoteProfile(user, spaces, boxes, active, deleted);
+    clearDeleted(user.id, deleted);
+    if (sync.user === user && typeof r.rev === 'number') {
+      // The server kept spaces / boxes this list left out: pull its merged copy next poll.
+      sync.rev = r.kept > 0 ? -1 : r.rev;
+      if (r.kept > 0) setTimeout(pull, 0);
+    }
   } catch (err) {
     noteBackendError(err);
     if (sync.disabled) { sync.dirty = false; }
@@ -380,7 +410,7 @@ export function useSpaceSync(user) {
     const onHide = () => {
       if (!sync.dirty || sync.rev === null) return;
       const { spaces, boxes, active } = snapshot(userId);
-      if (beaconSaveRemoteProfile(me, spaces, boxes, active)) sync.dirty = false;
+      if (beaconSaveRemoteProfile(me, spaces, boxes, active, readDeleted(userId))) sync.dirty = false;
     };
     const interval = setInterval(() => { if (document.visibilityState === 'visible') pull(); }, POLL_MS);
     window.addEventListener('focus', onVisible);

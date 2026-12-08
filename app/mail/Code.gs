@@ -13,6 +13,13 @@
  *                    { action: 'saveProfile', user: {email,name}, spaces: [...], boxes: {spaceId: [...]}, active?: '<spaceId>' }
  *      The profile is the account's list of spaces (and their boxes), keyed by e-mail, so the same
  *      account sees the same spaces in every browser / device.
+ *      v5: a profile save never silently drops a space or a box. Anything the saved list leaves
+ *      out is kept unless it is named in `deleted: { spaces: [ids], boxes: [ids] }` (an explicit
+ *      delete from the app). The reply's `kept` counts what was kept back; the client then pulls.
+ *   Backups (v5): before the first write of each day every document is copied to
+ *      "Tixup Data/backups" as <id>@<yyyy-MM-dd>.json, and a save that removes many Tix (or
+ *      boxes / spaces) is preceded by a <id>@<date>T<time>-shrink.json copy. Kept BACKUP_DAYS days.
+ *      Restore: open the backup in Drive, copy its text into <id>.json (see README).
  *   Box permissions (v4): the owner's `save` may carry space.boxes [{id,name}] and space.access
  *      { boxId: { default: 'edit'|'view'|'hidden', members: { email: level } } }. Only the owner
  *      (the first saver) can change them. A member's `load` leaves out Tix in boxes hidden from
@@ -28,7 +35,11 @@ var SENDER_NAME = 'Tixup';
 var DATA_FOLDER_NAME = 'Tixup Data';
 var PRESENCE_TTL_S = 45;      // a member counts as online this long after their last load
 var MAX_DOC_BYTES = 4 * 1024 * 1024;
-var BACKEND_VERSION = 4;      // bump on every change; `?action=ping` / { action: 'ping' } report it
+var BACKUP_FOLDER_NAME = 'backups'; // inside DATA_FOLDER_NAME
+var BACKUP_DAYS = 30;
+var SHRINK_MIN_TIX = 10;            // a save that drops this many Tix (or SHRINK_RATIO of them) is
+var SHRINK_RATIO = 0.3;             // snapshotted first
+var BACKEND_VERSION = 5;      // bump on every change; `?action=ping` / { action: 'ping' } report it
 
 function doPost(e) {
   try {
@@ -259,6 +270,7 @@ function saveSpace_(body) {
     };
     var json = JSON.stringify(doc);
     if (json.length > MAX_DOC_BYTES) return { ok: false, error: 'Space is too large' };
+    if (prev && isShrink_(prev, doc)) backup_(id, 'shrink');
     writeDoc_(id, doc, json);
     return { ok: true, rev: doc.rev, updatedAt: doc.updatedAt, version: BACKEND_VERSION };
   } finally {
@@ -298,10 +310,37 @@ function saveProfile_(body) {
     });
   }
 
+  var deleted = body.deleted || {};
+  var delSpaces = idSet_(deleted.spaces);
+  var delBoxes = idSet_(deleted.boxes);
+
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
     var prev = readJson_(id);
+    // Never drop a space or a box the app did not explicitly delete: a stale or half-loaded
+    // browser used to replace the whole list (Korea Mood lost every box that way).
+    var kept = 0;
+    if (prev && Array.isArray(prev.spaces)) {
+      prev.spaces.forEach(function (s) {
+        if (!s || !cleanId_(s.id) || delSpaces[s.id] || indexById_(spaces, s.id) !== -1) return;
+        spaces.push(s);
+        kept++;
+      });
+      var prevBoxes = prev.boxes || {};
+      Object.keys(prevBoxes).forEach(function (sid) {
+        if (delSpaces[sid] || indexById_(spaces, sid) === -1 || !Array.isArray(prevBoxes[sid])) return;
+        var list = boxes[sid] || [];
+        prevBoxes[sid].forEach(function (b) {
+          if (!b || !b.id || delBoxes[b.id] || indexById_(list, b.id) !== -1) return;
+          list.push(b);
+          kept++;
+        });
+        boxes[sid] = list;
+      });
+    }
+    var removed = Object.keys(delSpaces).length + Object.keys(delBoxes).length;
+    if (prev && removed) backup_(id, 'delete');
     var doc = {
       email: String(email).trim().toLowerCase(),
       name: body.user.name ? String(body.user.name).slice(0, 100) : ((prev && prev.name) || null),
@@ -314,7 +353,7 @@ function saveProfile_(body) {
     var json = JSON.stringify(doc);
     if (json.length > MAX_DOC_BYTES) return { ok: false, error: 'Profile is too large' };
     writeDoc_(id, doc, json);
-    return { ok: true, rev: doc.rev, updatedAt: doc.updatedAt };
+    return { ok: true, rev: doc.rev, updatedAt: doc.updatedAt, kept: kept, version: BACKEND_VERSION };
   } finally {
     lock.releaseLock();
   }
@@ -370,6 +409,7 @@ function writeDoc_(id, doc, json) {
   var s = json || JSON.stringify(doc);
   var f = docFile_(id);
   if (f) {
+    dailyBackup_(id, f);
     f.setContent(s);
   } else {
     var file = dataFolder_().createFile(id + '.json', s, 'application/json');
@@ -377,7 +417,82 @@ function writeDoc_(id, doc, json) {
   }
 }
 
+// ---------------------------------------------------------------- backups
+
+function backupFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  var fid = props.getProperty('backupFolderId');
+  if (fid) {
+    try { return DriveApp.getFolderById(fid); } catch (e) { /* gone, recreate */ }
+  }
+  var parent = dataFolder_();
+  var it = parent.getFoldersByName(BACKUP_FOLDER_NAME);
+  var folder = it.hasNext() ? it.next() : parent.createFolder(BACKUP_FOLDER_NAME);
+  props.setProperty('backupFolderId', folder.getId());
+  return folder;
+}
+
+function today_() {
+  return Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Seoul', 'yyyy-MM-dd');
+}
+
+/** Copies the document as it is now. tag 'daily' → <id>@<date>.json, else <id>@<date>T<time>-<tag>.json */
+function backup_(id, tag, file) {
+  try {
+    var f = file || docFile_(id);
+    if (!f) return;
+    var tz = Session.getScriptTimeZone() || 'Asia/Seoul';
+    var stamp = tag === 'daily' ? today_() : Utilities.formatDate(new Date(), tz, "yyyy-MM-dd'T'HHmmss") + '-' + tag;
+    f.makeCopy(id + '@' + stamp + '.json', backupFolder_());
+  } catch (e) {
+    console.warn('backup failed for ' + id + ': ' + e); // never block a save on a backup
+  }
+}
+
+/** First write of the day for a document: keep yesterday's last state. Prunes old backups daily. */
+function dailyBackup_(id, file) {
+  var props = PropertiesService.getScriptProperties();
+  var day = today_();
+  var key = 'bk:' + id;
+  if (props.getProperty(key) === day) return;
+  backup_(id, 'daily', file);
+  props.setProperty(key, day);
+  if (props.getProperty('bk:pruned') !== day) {
+    props.setProperty('bk:pruned', day);
+    pruneBackups_();
+  }
+}
+
+function pruneBackups_() {
+  try {
+    var cutoff = Date.now() - BACKUP_DAYS * 24 * 3600 * 1000;
+    var it = backupFolder_().getFiles();
+    while (it.hasNext()) {
+      var f = it.next();
+      if (f.getDateCreated().getTime() < cutoff) f.setTrashed(true);
+    }
+  } catch (e) {
+    console.warn('prune failed: ' + e);
+  }
+}
+
+/** True when a space save removes many Tix, or any box. */
+function isShrink_(prev, next) {
+  var a = (prev.tasks || []).length;
+  var b = (next.tasks || []).length;
+  var lost = a - b;
+  if (lost >= SHRINK_MIN_TIX || (a >= 5 && lost / a >= SHRINK_RATIO)) return true;
+  var nextBoxes = (next.space && next.space.boxes) || [];
+  return ((prev.space && prev.space.boxes) || []).some(function (x) { return x && indexById_(nextBoxes, x.id) === -1; });
+}
+
 // ---------------------------------------------------------------- helpers
+
+function idSet_(list) {
+  var out = {};
+  (Array.isArray(list) ? list : []).forEach(function (x) { if (cleanId_(x)) out[x] = true; });
+  return out;
+}
 
 function cleanId_(s) {
   return (typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s)) ? s : null;

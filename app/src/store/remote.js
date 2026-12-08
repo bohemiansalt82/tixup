@@ -65,15 +65,18 @@ export function loadRemoteProfile(user) {
   return call({ action: 'profile', user: { email: user.email } });
 }
 
-/** → { rev, updatedAt } */
-export function saveRemoteProfile(user, spaces, boxes, active) {
-  return call({ action: 'saveProfile', user: { email: user.email, name: user.name }, spaces, boxes, active: active || null });
+/**
+ * → { rev, updatedAt, kept? }. `deleted` ({ spaces, boxes } ids) names what the user removed:
+ * backend v5 keeps every space / box a save leaves out unless it is listed there (`kept` > 0).
+ */
+export function saveRemoteProfile(user, spaces, boxes, active, deleted = null) {
+  return call({ action: 'saveProfile', user: { email: user.email, name: user.name }, spaces, boxes, active: active || null, deleted });
 }
 
 /** Fire-and-forget profile save for pagehide; the response is ignored. */
-export function beaconSaveRemoteProfile(user, spaces, boxes, active) {
+export function beaconSaveRemoteProfile(user, spaces, boxes, active, deleted = null) {
   if (!API_ENDPOINT || typeof navigator.sendBeacon !== 'function') return false;
-  const body = JSON.stringify({ action: 'saveProfile', user: { email: user.email, name: user.name }, spaces, boxes, active: active || null });
+  const body = JSON.stringify({ action: 'saveProfile', user: { email: user.email, name: user.name }, spaces, boxes, active: active || null, deleted });
   try {
     return navigator.sendBeacon(API_ENDPOINT, new Blob([body], { type: 'text/plain;charset=utf-8' }));
   } catch {

@@ -53,7 +53,19 @@ All calls are `POST <endpoint>` with a `text/plain` JSON body (no CORS preflight
 | `{ action: "load", space: "<id>", member?: { email } }` | Returns `{ found, space, tasks, online, rev, updatedAt }`; records `member.email` on the space and as present (`online` = e-mails seen in the last 45 s, kept in CacheService). |
 | `{ action: "save", space: { id, name, visibility }, tasks, by?: { name, email } }` | Replaces the task list, bumps `rev`, remembers the first saver as owner. Last write wins. |
 | `{ action: "profile", user: { email } }` | Returns `{ found, spaces, boxes, rev, updatedAt }` for the account (file `user-<md5(email)>.json`). |
-| `{ action: "saveProfile", user: { email, name }, spaces, boxes, active? }` | Replaces the account's space list and boxes (and the last active space), bumps `rev`. Last write wins. |
+| `{ action: "saveProfile", user: { email, name }, spaces, boxes, active?, deleted?: { spaces, boxes } }` | Saves the account's space list and boxes (and the last active space), bumps `rev`. v5: a space / box the list leaves out is **kept** unless its id is in `deleted` (the app sends what the user deleted); `kept` in the reply counts what was kept back. |
+
+### Backups (v5)
+
+Before the first write of each day, every document (`space-*.json`, `user-*.json`) is copied to
+**Tixup Data/backups** as `<id>@<yyyy-MM-dd>.json` (the state at the end of the previous day of use).
+A space save that drops 10+ Tix (or 30 %), or drops a box, and a profile save with explicit
+deletes, first write `<id>@<yyyy-MM-dd>T<HHmmss>-shrink.json` / `-delete.json`. Backups older than
+30 days (`BACKUP_DAYS`) are trashed once a day.
+
+Restore: in Drive open the backup → copy its text → open `<id>.json` in **Tixup Data** and replace
+its content (or delete `<id>.json` and rename the backup to `<id>.json`). Open browsers pick it up on
+their next pull; keep the space closed elsewhere while restoring so no tab saves over it.
 
 Client side (`src/store/useTaskStore.js` + `src/store/remote.js`):
 - localStorage stays the instant store; on mount, window focus, and every 15 s the app pulls the
