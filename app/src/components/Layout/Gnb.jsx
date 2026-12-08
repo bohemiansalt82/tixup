@@ -207,8 +207,8 @@ export function Gnb({ tasks = [], view = 'timeline', onViewChange, boxes: boxesP
             <div className="gnb-user-menu">
               <img className="gnb-user-avatar" src={user.picture} alt="" referrerPolicy="no-referrer" />
               <div className="gnb-user-info">
-                <div className="gnb-user-name">{user.name}</div>
-                <div className="gnb-user-email">{user.email}</div>
+                <div className="gnb-user-name" title={user.name}>{user.name}</div>
+                <div className="gnb-user-email" title={user.email}>{user.email}</div>
               </div>
               <button type="button" className="gnb-user-logout" onClick={() => { if (confirm('Sign out?')) logout(); }}>
                 Sign out
