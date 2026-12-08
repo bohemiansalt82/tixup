@@ -7,6 +7,8 @@ import { useTimelineDrag } from '../../hooks/useTimelineDrag';
 const VIEW_PRESETS = { month: 20, week: 48, day: 80 };
 
 const SIDEBAR_WIDTH = 459; // Figma 37635:4541: 40px select column + 419px
+const EDGE_ARROW_SIZE = 20; // keep in sync with .timeline-edge-arrow
+const EDGE_ARROW_INSET = 6;
 
 // isLocked(id): a Tix in a box I may only view (Box permissions) — its bar cannot be dragged.
 export function TimelineView({ tasks, exitingIds, newIds, collapsingParentIds, expandingParentIds, onSaveBarPositions, isLocked }) {
@@ -29,11 +31,42 @@ export function TimelineView({ tasks, exitingIds, newIds, collapsingParentIds, e
   const [cellWidth, setCellWidth] = useState(CELL_WIDTH);
   const [viewMode, setViewMode] = useState('week');
 
-  const { renderHeader, scrollToToday, scrollPrev, scrollNext, updateZoom } = useTimelineScroll({
+  // Notion-style edge arrows: a bar entirely outside the visible range gets a ← / → pinned to
+  // that edge of its row; clicking it scrolls to the bar. Imperative like the rest of the
+  // timeline (runs on every scroll frame), so it only reads style values, never layout.
+  const updateEdgeArrows = useCallback(() => {
+    const vp = viewportRef.current;
+    const tbody = tbodyRef.current;
+    if (!vp || !tbody) return;
+    const visLeft = vp.scrollLeft + panOffsetRef.current;
+    const visRight = visLeft + vp.clientWidth;
+    tbody.querySelectorAll('.timeline-row').forEach((row) => {
+      const bar = row.firstElementChild;
+      const arrow = row.lastElementChild;
+      if (!bar || !arrow?.classList.contains('timeline-edge-arrow')) return;
+      const l = parseSafePx(bar.style.left, 0);
+      const r = l + parseSafePx(bar.style.width, 0);
+      const dir = r <= visLeft ? 'left' : l >= visRight ? 'right' : '';
+      if (arrow.dataset.dir !== dir) arrow.dataset.dir = dir;
+      if (dir) arrow.style.left = `${dir === 'left' ? visLeft + EDGE_ARROW_INSET : visRight - EDGE_ARROW_INSET - EDGE_ARROW_SIZE}px`;
+    });
+  }, []);
+
+  const { renderHeader, scrollToToday, scrollToPx, scrollPrev, scrollNext, updateZoom } = useTimelineScroll({
     viewportRef, tbodyRef, daysHeaderRef, gridBackRef, floatingLabelsRef,
     todayRef, fixedMasterRef, panOffsetRef, cellWidthRef,
-    isDraggingRef, isResizingRef, setCellWidth,
+    isDraggingRef, isResizingRef, setCellWidth, onViewportChange: updateEdgeArrows,
   });
+
+  // Rows / bar positions changed (edit, drag end, sync, collapse): re-check which bars are off-screen.
+  useEffect(() => { updateEdgeArrows(); }, [tasks, cellWidth, updateEdgeArrows]);
+
+  const handleTbodyClick = useCallback((e) => {
+    const arrow = e.target.closest('.timeline-edge-arrow');
+    const bar = arrow?.parentElement?.firstElementChild;
+    if (!bar) return;
+    scrollToPx(parseSafePx(bar.style.left, 0));
+  }, [scrollToPx]);
 
   const handleViewChange = useCallback((mode) => {
     setViewMode(mode);
@@ -90,6 +123,7 @@ export function TimelineView({ tasks, exitingIds, newIds, collapsingParentIds, e
     // Left button only: a right-click / ctrl-click opens the browser menu, which swallows the
     // mouse-up — the bar drag or marquee then stayed glued to the pointer.
     if (e.button !== 0 || e.ctrlKey) return;
+    if (e.target.closest('.timeline-edge-arrow')) { e.stopPropagation(); e.preventDefault(); return; } // click handles it
     const resizer = e.target.closest('.timeline-bar-resizer');
     const bar = e.target.closest('.timeline-bar');
 
@@ -271,7 +305,7 @@ export function TimelineView({ tasks, exitingIds, newIds, collapsingParentIds, e
               style={{ position: 'absolute', top: 0, bottom: 0, left: 0, width: '2000000px', pointerEvents: 'none' }}
             />
             <div className="timeline-today-line" id="timeline-today-indicator" ref={todayRef} />
-            <div id="timeline-tbody" ref={tbodyRef} onMouseDown={handleTbodyMouseDown} onDoubleClick={handleDblClick}>
+            <div id="timeline-tbody" ref={tbodyRef} onMouseDown={handleTbodyMouseDown} onClick={handleTbodyClick} onDoubleClick={handleDblClick}>
               <div className="timeline-marquee" ref={marqueeRef} aria-hidden="true" />
               {(() => {
                 const collapsedParentIds = new Set(tasks.filter(t => t.collapsed).map(t => t.id));
@@ -330,6 +364,10 @@ const TimelineRow = memo(function TimelineRow({ task, cellWidth, isExiting, isCo
         <span className="timeline-bar-label">{task.title}</span>
         <div className="timeline-bar-resizer resizer-right" />
       </div>
+      {/* Shown / placed by TimelineView.updateEdgeArrows when the bar is off-screen (data-dir). */}
+      <button type="button" className="timeline-edge-arrow" title={`${task.title || 'Tix'}(으)로 이동`} aria-label="바로 이동" tabIndex={-1}>
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8M6.5 2.5 10 6l-3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+      </button>
     </div>
   );
 });

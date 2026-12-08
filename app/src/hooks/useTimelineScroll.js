@@ -7,8 +7,11 @@ const JUMP_MARGIN = 5000;
 export function useTimelineScroll({
   viewportRef, tbodyRef, daysHeaderRef, gridBackRef, floatingLabelsRef,
   todayRef, fixedMasterRef, panOffsetRef, cellWidthRef, isDraggingRef, isResizingRef,
-  setCellWidth,
+  setCellWidth, onViewportChange,
 }) {
+  // Called after every pan / scroll / zoom repaint (edge arrows for off-screen bars).
+  const onViewportChangeRef = useRef(onViewportChange);
+  useEffect(() => { onViewportChangeRef.current = onViewportChange; }, [onViewportChange]);
   const lastStartDayRef = useRef(null);
   const rafRef = useRef(null);
 
@@ -28,6 +31,7 @@ export function useTimelineScroll({
       // Centre the line under the "today" circle in the day header (Figma 37635:4541).
       todayRef.current.style.left = `${CENTER_PX + cellWidthRef.current / 2 - 0.5}px`;
     }
+    onViewportChangeRef.current?.();
   }, [panOffsetRef, viewportRef, daysHeaderRef, gridBackRef, tbodyRef, floatingLabelsRef, todayRef]);
 
   const renderHeader = useCallback(() => {
@@ -161,6 +165,22 @@ export function useTimelineScroll({
     }
   }, [viewportRef, panOffsetRef, animateScroll, renderHeader]);
 
+  /** Brings visual px `x` (tbody coordinates) to `margin` px from the viewport's left edge. */
+  const scrollToPx = useCallback((x, margin = 2 * cellWidthRef.current) => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const target = x - panOffsetRef.current - margin;
+    const dist = Math.abs(target - viewport.scrollLeft);
+    if (target > JUMP_MARGIN && target < VIRTUAL_WIDTH - JUMP_MARGIN && dist < 15000) {
+      animateScroll(target);
+    } else {
+      // Too far for the scroll canvas: re-centre the pan on the target, then jump.
+      panOffsetRef.current = x - VIRTUAL_WIDTH / 2;
+      viewport.scrollLeft = VIRTUAL_WIDTH / 2 - margin;
+      renderHeader();
+    }
+  }, [viewportRef, panOffsetRef, cellWidthRef, animateScroll, renderHeader]);
+
   const scrollPrev = useCallback(() => {
     const vp = viewportRef.current;
     if (vp) animateScroll(vp.scrollLeft - 14 * cellWidthRef.current);
@@ -219,5 +239,5 @@ export function useTimelineScroll({
     };
   }, [viewportRef, handleScroll, handleWheel]);
 
-  return { renderHeader, scrollToToday, scrollPrev, scrollNext, updateZoom };
+  return { renderHeader, scrollToToday, scrollToPx, scrollPrev, scrollNext, updateZoom };
 }
